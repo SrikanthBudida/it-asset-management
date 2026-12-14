@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>IT Asset Management</title>
+  <link rel="stylesheet" href="/static/ops-ui.css" />
+  <script src="/static/ops-ui.js"></script>
+  <script src="/static/chart.umd.js"></script>
+</head>
+<body>
+<header class="top">
+  <h1>📦 IT Asset Management <span class="tag">ITAM</span></h1>
+  <nav>
+    <a class="btn" href="/api/devices/export.csv">⬇ Export CSV</a>
+    <a class="btn" href="/docs" target="_blank">API</a>
+    <button class="btn" onclick="ops.toggleTheme()" aria-label="Toggle theme">☀︎/☾ Theme</button>
+  </nav>
+</header>
+<main>
+  <section class="kpis" id="kpis"></section>
+
+  <div class="grid half">
+    <div class="card"><h2>Devices by status</h2><div class="chart"><canvas id="status"></canvas></div></div>
+    <div class="card"><h2>Assigned devices by department</h2><div class="chart"><canvas id="dept"></canvas></div></div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <h2>Device inventory
+      <span style="display:flex;gap:8px;text-transform:none;letter-spacing:0">
+        <input id="q" placeholder="Search tag, serial, model, user…" style="width:240px" />
+        <select id="status-filter"><option value="">All statuses</option><option>in-stock</option><option>assigned</option><option>repair</option><option>retired</option></select>
+      </span>
+    </h2>
+    <div class="scroll" id="devices" style="max-height:420px"></div>
+  </div>
+
+  <div class="grid half" style="margin-top:14px">
+    <div class="card"><h2>Warranty — expired or expiring in 90 days</h2><div class="scroll" id="warranty"></div></div>
+    <div class="card"><h2>Software licenses</h2><div class="scroll" id="licenses"></div></div>
+  </div>
+
+  <div class="card" style="margin-top:14px"><h2>Audit log</h2><div class="scroll" id="audit" style="max-height:240px"></div></div>
+</main>
+<footer>Demo data only · Self-hosted · FastAPI + SQLite</footer>
+
+<script>
+let employees = [];
+const charts = {};
+const money = (v) => "$" + Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 });
+
+async function load() {
+  const [d, w, lic, audit] = await Promise.all([ops.api("/api/dashboard"), ops.api("/api/warranty"), ops.api("/api/licenses"), ops.api("/api/audit?limit=30")]);
+  employees = await ops.api("/api/employees");
+  const st = d.devices_by_status;
+  document.getElementById("kpis").innerHTML = [
+    ["Total devices", d.devices_total, `${st["in-stock"] || 0} in stock · ${st.repair || 0} in repair`, ""],
+    ["Assigned", st.assigned || 0, `${d.employees} active employees`, "good"],
+    ["Without a device", d.employees_without_device, "active employees", d.employees_without_device ? "warn" : "good"],
+    ["Warranty expired", d.warranty_expired, `${d.warranty_expiring_90d} expiring ≤ 90 days`, d.warranty_expired ? "alert" : ""],
+    ["Asset value", money(d.asset_value), "excluding retired", ""],
+    ["License seats", `${d.license_seats_used}/${d.license_seats_total}`, `${money(d.license_unused_cost)} / yr unused`, "warn"],
+  ].map(([l, v, s, c]) => `<div class="kpi ${c}"><div class="label">${l}</div><div class="value">${v}</div><div class="sub">${s}</div></div>`).join("");
+
+  const c = ops.chartColors();
+  Chart.defaults.color = c.fg; Chart.defaults.borderColor = c.grid;
+  Object.values(charts).forEach((x) => x.destroy());
+  const sl = Object.keys(st);
+  const palette = { "in-stock": c.accent, assigned: "#16a34a", repair: "#d97706", retired: "#64748b" };
+  charts.s = new Chart(document.getElementById("status"), { type: "doughnut",
+    data: { labels: sl, datasets: [{ data: sl.map((k) => st[k]), backgroundColor: sl.map((k) => palette[k]), borderWidth: 0 }] },
+    options: { maintainAspectRatio: false, cutout: "65%", plugins: { legend: { position: "right" } } } });
+  charts.d = new Chart(document.getElementById("dept"), { type: "bar",
+    data: { labels: d.devices_by_department.map((r) => r.department), datasets: [{ data: d.devices_by_department.map((r) => r.devices), backgroundColor: c.accent, borderRadius: 4 }] },
+    options: { maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { ticks: { precision: 0 } } } } });
+
+  ops.table(document.getElementById("warranty"), [
+    { label: "Asset", render: (r) => `<span class="mono">${ops.esc(r.asset_tag)}</span>` },
+    { label: "Model", render: (r) => `${ops.esc(r.manufacturer)} ${ops.esc(r.model)}` },
+    { label: "User", render: (r) => ops.esc(r.assigned_to || "—") },
+    { label: "Ends", render: (r) => ops.fmtDate(r.warranty_end) },
+    { label: "", render: (r) => ops.pill(r.warranty_state) + ` <span class="muted">${r.days_left}d</span>` },
+  ], w, "All warranties OK");
+
+  ops.table(document.getElementById("licenses"), [
+    { label: "Software", render: (r) => `${ops.esc(r.software)}<div class="muted">${ops.esc(r.vendor)}</div>` },
+    { label: "Seats", render: (r) => `${r.seats_used}/${r.seats_total}<div class="bar" style="margin-top:4px"><span style="width:${r.utilization * 100}%"></span></div>` },
+    { label: "Unused / yr", render: (r) => money(r.wasted_cost) },
+    { label: "Expiry", render: (r) => r.expiry_date ? `${ops.fmtDate(r.expiry_date)} ${r.days_to_expiry < 0 ? ops.pill("expired") : r.days_to_expiry <= 60 ? ops.pill("expiring") : ""}` : "—" },
+  ], lic);
+
+  ops.table(document.getElementById("audit"), [
+    { label: "When", render: (r) => `<span class="mono">${ops.esc(r.at.replace("T", " ").slice(0, 16))}</span>` },
+    { label: "Action", render: (r) => `<span class="mono">${ops.esc(r.action)}</span>` },
+    { label: "Detail", key: "detail" },
+  ], audit);
+
+  await loadDevices();
+}
+
+async function loadDevices() {
+  const q = document.getElementById("q").value.trim(), s = document.getElementById("status-filter").value;
+  const params = new URLSearchParams(); if (q) params.set("q", q); if (s) params.set("status", s);
+  const rows = await ops.api("/api/devices?" + params);
+  const empOpts = employees.filter((e) => e.active).map((e) => `<option value="${e.id}">${ops.esc(e.name)} (${ops.esc(e.department)})</option>`).join("");
+  ops.table(document.getElementById("devices"), [
+    { label: "Asset tag", render: (r) => `<span class="mono">${ops.esc(r.asset_tag)}</span><div class="muted mono">${ops.esc(r.serial)}</div>` },
+    { label: "Device", render: (r) => `${ops.esc(r.manufacturer)} ${ops.esc(r.model)}<div class="muted">${ops.esc(r.device_type)} · ${ops.esc(r.os || "—")}</div>` },
+    { label: "Status", render: (r) => ops.pill(r.status) },
+    { label: "Assigned to", render: (r) => r.assigned_to ? `${ops.esc(r.assigned_to)}<div class="muted">${ops.esc(r.department)}</div>` : "—" },
+    { label: "Warranty", render: (r) => `${ops.fmtDate(r.warranty_end)}<div class="muted">${r.warranty_days_left < 0 ? "expired" : r.warranty_days_left + " days left"}</div>` },
+    { label: "Action", render: (r) =>
+        r.status === "assigned" ? `<button class="btn" onclick="ret(${r.id})">Return</button>`
+        : r.status === "in-stock" ? `<select onchange="assign(${r.id}, this.value)"><option value="">Assign to…</option>${empOpts}</select>`
+        : r.status === "repair" ? `<button class="btn" onclick="setStatus(${r.id}, 'in-stock')">Back in stock</button>` : "" },
+  ], rows, "No devices match");
+}
+
+async function post(url, body, method = "POST") {
+  try { await ops.api(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); return true; }
+  catch (e) { ops.toast("Error: " + e.message); return false; }
+}
+async function assign(id, emp) { if (emp && await post(`/api/devices/${id}/assign`, { employee_id: +emp })) { ops.toast("Device assigned"); load(); } }
+async function ret(id) { if (await post(`/api/devices/${id}/return`, { new_status: "in-stock" })) { ops.toast("Device returned to stock"); load(); } }
+async function setStatus(id, status) { if (await post(`/api/devices/${id}/status`, { status }, "PATCH")) { ops.toast("Status updated"); load(); } }
+
+let t; document.getElementById("q").addEventListener("input", () => { clearTimeout(t); t = setTimeout(loadDevices, 250); });
+document.getElementById("status-filter").addEventListener("change", loadDevices);
+window.onThemeChange = load;
+load().catch((e) => ops.toast("Failed to load: " + e.message));
+</script>
+</body>
+</html>
